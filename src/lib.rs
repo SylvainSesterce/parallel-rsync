@@ -8,4 +8,6 @@
 pub mod chunks;
 pub mod cli;
 pub mod listing;
+pub mod logger;
+pub mod rsync_args;
 pub mod tempdir;
