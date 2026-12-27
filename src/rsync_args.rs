@@ -50,8 +50,6 @@ impl std::error::Error for Error {}
 pub struct Invocation {
     positionals: Vec<usize>,
     has_rsh: bool,
-    has_recursion: bool,
-    has_no_recursion: bool,
 }
 
 impl Invocation {
@@ -65,8 +63,6 @@ impl Invocation {
     pub fn parse(args: &[OsString], mode: Mode) -> Result<Self, Error> {
         let mut positionals = Vec::new();
         let mut has_rsh = false;
-        let mut has_recursion = false;
-        let mut has_no_recursion = false;
         let mut end_of_options = false;
         let mut index = 0;
 
@@ -89,11 +85,8 @@ impl Invocation {
                 let (name, has_value) = split_long_option(long);
                 check_long_option(name)?;
 
-                match name {
-                    b"rsh" => has_rsh = true,
-                    b"recursive" | b"archive" => has_recursion = true,
-                    b"no-recursive" | b"no-r" => has_no_recursion = true,
-                    _ => {}
+                if name == b"rsh" {
+                    has_rsh = true;
                 }
 
                 index += if !has_value && long_option_takes_argument(name) {
@@ -109,7 +102,6 @@ impl Invocation {
                 let option = token[short_index];
                 match option {
                     b'e' => has_rsh = true,
-                    b'r' | b'a' => has_recursion = true,
                     b'R' => {
                         return Err(Error::new(
                             "--relative/--no-relative conflicts with prsync's chunked transfers",
@@ -150,8 +142,6 @@ impl Invocation {
         Ok(Self {
             positionals,
             has_rsh,
-            has_recursion,
-            has_no_recursion,
         })
     }
 
@@ -168,13 +158,6 @@ impl Invocation {
     /// Whether the user supplied `-e` or `--rsh`.
     pub fn has_rsh(&self) -> bool {
         self.has_rsh
-    }
-
-    /// Whether a listing pass should add `--recursive`.
-    ///
-    /// An explicit recursion choice by the user is always respected.
-    pub fn should_add_recursion(&self) -> bool {
-        !self.has_recursion && !self.has_no_recursion
     }
 
     /// Whether either endpoint uses a remote shell (`host:path`).
@@ -208,14 +191,14 @@ impl Invocation {
 ///
 /// The supplied destination argument, if any, is discarded and replaced by
 /// `destination` so the dry run lists every entry rather than only the
-/// entries that differ from the user's destination. `--recursive` is added
-/// when the user made no explicit recursion choice.
+/// entries that differ from the user's destination. Recursion is left exactly
+/// as the user supplied it, matching the transfer pass.
 pub fn listing_only_args(
     args: &[OsString],
     invocation: &Invocation,
     destination: &OsStr,
 ) -> Vec<OsString> {
-    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut out = Vec::with_capacity(args.len() + 1);
     for (index, arg) in args.iter().enumerate() {
         if Some(index) == invocation.destination_index() {
             continue;
@@ -223,9 +206,6 @@ pub fn listing_only_args(
         out.push(arg.clone());
     }
 
-    if invocation.should_add_recursion() {
-        insert_option(&mut out, OsString::from("--recursive"));
-    }
     out.push(destination.to_owned());
     out
 }
@@ -511,7 +491,6 @@ mod tests {
         assert_eq!(invocation.source_index(), 5);
         assert_eq!(invocation.destination_index(), Some(6));
         assert!(invocation.has_rsh());
-        assert!(invocation.has_recursion);
     }
 
     #[test]
@@ -571,8 +550,17 @@ mod tests {
         let listing = listing_only_args(&args, &invocation, OsStr::new("/tmp/empty"));
         assert_eq!(
             listing,
-            os_strings(&["-v", "host:html", "--recursive", "/tmp/empty"])
+            os_strings(&["-v", "host:html", "/tmp/empty"]),
+            "listing must not add recursion when the user did not ask for it"
         );
+    }
+
+    #[test]
+    fn preserves_an_explicit_recursion_choice() {
+        let args = os_strings(&["-r", "src", "dst"]);
+        let invocation = Invocation::parse(&args, Mode::List).expect("valid");
+        let listing = listing_only_args(&args, &invocation, OsStr::new("/tmp/empty"));
+        assert_eq!(listing, os_strings(&["-r", "src", "/tmp/empty"]));
     }
 
     #[test]

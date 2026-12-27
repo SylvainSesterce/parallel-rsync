@@ -59,23 +59,33 @@ pub fn assign(files: &[FileEntry], parallelism: usize) -> Vec<Chunk> {
     chunks
 }
 
-/// Removes the trailing slash rsync uses to mark a directory entry.
+/// Removes the trailing slash rsync uses to mark a directory entry, and
+/// prefixes names that rsync's `--files-from` parser would treat as comments.
 ///
 /// `--files-from` treats `dir/` as "copy this directory recursively", while
 /// `dir` only creates the directory. Since every file is listed explicitly,
 /// keeping the slash would make a chunk transfer other chunks' files.
+///
+/// `--files-from` also skips lines beginning with `#` or `;`, so those names
+/// are anchored with a leading `./` to keep them as literal paths.
 fn transfer_path(path: &OsStr) -> OsString {
     let bytes = path.as_bytes();
     let end = bytes
         .iter()
         .rposition(|&byte| byte != b'/')
         .map_or(0, |index| index + 1);
-
-    if end == 0 || end == bytes.len() {
-        path.to_owned()
+    let trimmed = if end == 0 || end == bytes.len() {
+        bytes
     } else {
-        OsString::from_vec(bytes[..end].to_vec())
+        &bytes[..end]
+    };
+
+    let mut out = Vec::with_capacity(trimmed.len() + 2);
+    if matches!(trimmed.first(), Some(b'#' | b';')) {
+        out.extend_from_slice(b"./");
     }
+    out.extend_from_slice(trimmed);
+    OsString::from_vec(out)
 }
 
 #[cfg(test)]
@@ -174,5 +184,44 @@ mod tests {
             chunks[0].paths,
             [OsString::from("dir"), OsString::from("dir/file.txt")]
         );
+    }
+
+    #[test]
+    fn anchors_paths_that_files_from_would_treat_as_comments() {
+        let input = vec![
+            FileEntry {
+                size: 1,
+                path: OsString::from("#hash.txt"),
+            },
+            FileEntry {
+                size: 1,
+                path: OsString::from(";semi.txt"),
+            },
+            FileEntry {
+                size: 1,
+                path: OsString::from("normal.txt"),
+            },
+        ];
+
+        let chunks = assign(&input, 1);
+        assert_eq!(
+            chunks[0].paths,
+            [
+                OsString::from("./#hash.txt"),
+                OsString::from("./;semi.txt"),
+                OsString::from("normal.txt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn anchors_comment_like_directories_without_keeping_the_slash() {
+        let input = vec![FileEntry {
+            size: 0,
+            path: OsString::from("#dir/"),
+        }];
+
+        let chunks = assign(&input, 1);
+        assert_eq!(chunks[0].paths, [OsString::from("./#dir")]);
     }
 }

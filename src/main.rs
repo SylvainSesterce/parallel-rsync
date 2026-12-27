@@ -39,19 +39,13 @@ const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 /// Non-zero after SIGINT or SIGTERM has been received.
 static INTERRUPT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-/// Commands that are handled before any logging or transfer setup.
-enum EarlyCommand {
-    Help,
-    Version,
-}
-
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
-    if let Some(command) = early_command(&args) {
+    if let Some(command) = cli::early_command(&args) {
         match command {
-            EarlyCommand::Help => print_help(),
-            EarlyCommand::Version => print_version(),
+            cli::EarlyCommand::Help => cli::print_help(),
+            cli::EarlyCommand::Version => cli::print_version(),
         }
         return ExitCode::SUCCESS;
     }
@@ -67,80 +61,6 @@ fn main() -> ExitCode {
     };
     logger.flush();
     ExitCode::from(code)
-}
-
-fn early_command(args: &[OsString]) -> Option<EarlyCommand> {
-    if let Some(first) = args.first() {
-        match first.as_encoded_bytes() {
-            b"help" => return Some(EarlyCommand::Help),
-            b"version" => return Some(EarlyCommand::Version),
-            _ => {}
-        }
-    }
-
-    if args.iter().any(|arg| arg.as_encoded_bytes() == b"--help")
-        || (args.len() == 1 && args[0].as_encoded_bytes() == b"-h")
-    {
-        return Some(EarlyCommand::Help);
-    }
-    if args
-        .iter()
-        .any(|arg| matches!(arg.as_encoded_bytes(), b"--version" | b"-V"))
-    {
-        return Some(EarlyCommand::Version);
-    }
-
-    None
-}
-
-fn print_help() {
-    println!(
-        "\
-prsync {version}
-{description}
-
-Usage:
-  prsync [PRSYNC OPTIONS] [rsync args...]
-  prsync help
-  prsync version
-
-PRSYNC OPTIONS (must come before rsync arguments):
-  --parallel=N    Run at most N rsync processes at once
-                  (default: available CPUs, fallback {fallback})
-  --retries=N     Retry transient rsync failures N times (default: {retries})
-  --list          List the entries that would be transferred, then exit
-  -h, --help      Show this help
-  -V, --version   Show version information
-
-All other arguments are passed to rsync verbatim. Exactly one source and one
-destination are supported, matching rsync --files-from semantics.
-
-Examples:
-  prsync --parallel=8 -av --progress user@example.com:/data/ /backup/
-  prsync --list --recursive user@example.com:/data/
-  prsync -av /local/html user@example.com:/backup/
-
-Every transfer writes a hidden timestamped log file in the current directory:
-  .prsync-YYYYMMDDTHHMMSSZ-PID-N.log
-
-Exit status: 0 on success, 1 on a runtime error, 2 on a usage error, otherwise
-the first failing rsync exit code. SIGINT/SIGTERM exit with 128+signal.",
-        version = env!("CARGO_PKG_VERSION"),
-        description = env!("CARGO_PKG_DESCRIPTION"),
-        fallback = cli::FALLBACK_PARALLELISM,
-        retries = cli::FALLBACK_RETRIES,
-    );
-}
-
-fn print_version() {
-    println!("prsync {}", env!("CARGO_PKG_VERSION"));
-    println!("{}", env!("CARGO_PKG_DESCRIPTION"));
-    if let Some(repository) = option_env!("CARGO_PKG_REPOSITORY")
-        && !repository.is_empty()
-    {
-        println!("repository: {repository}");
-    }
-    println!("license: {}", env!("CARGO_PKG_LICENSE"));
 }
 
 fn create_logger() -> Logger {

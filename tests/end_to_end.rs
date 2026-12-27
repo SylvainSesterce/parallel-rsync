@@ -468,3 +468,135 @@ fn retries_a_transient_transfer_failure() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn transfers_files_whose_names_start_with_files_from_comment_markers() {
+    let scratch = ScratchDir::new("comment-names");
+    let source = scratch.path().join("source");
+    let destination = scratch.path().join("destination");
+    fs::create_dir(&source).expect("create source");
+    fs::create_dir(&destination).expect("create destination");
+    fs::write(source.join("#hash.txt"), b"hash\n").expect("write hash file");
+    fs::write(source.join(";semi.txt"), b"semi\n").expect("write semi file");
+    fs::write(source.join("normal.txt"), b"normal\n").expect("write normal file");
+
+    let source_arg = source.join("");
+    let destination_arg = destination.join("");
+    let output = prsync(
+        scratch.path(),
+        [
+            OsStr::new("--parallel=2"),
+            OsStr::new("--archive"),
+            source_arg.as_os_str(),
+            destination_arg.as_os_str(),
+        ],
+    );
+    assert_success(&output, "prsync with comment-like filenames");
+    assert_eq!(
+        snapshot(&source),
+        snapshot(&destination),
+        "files beginning with # or ; must be transferred"
+    );
+}
+
+#[test]
+fn does_not_treat_an_option_value_as_help_or_version() {
+    let scratch = ScratchDir::new("option-value-help");
+    let source = scratch.path().join("source");
+    let destination = scratch.path().join("destination");
+    fs::create_dir(&source).expect("create source");
+    fs::create_dir(&destination).expect("create destination");
+    fs::write(source.join("alpha.txt"), b"alpha\n").expect("write alpha");
+
+    let source_arg = source.join("");
+    let destination_arg = destination.join("");
+    let output = prsync(
+        scratch.path(),
+        [
+            OsStr::new("--archive"),
+            OsStr::new("--exclude"),
+            OsStr::new("--help"),
+            source_arg.as_os_str(),
+            destination_arg.as_os_str(),
+        ],
+    );
+    assert_success(&output, "prsync with --help as an option value");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("Usage:"),
+        "--help as an option value must not print prsync help"
+    );
+    assert!(
+        destination.join("alpha.txt").is_file(),
+        "the transfer must still happen"
+    );
+}
+
+#[test]
+fn listing_and_transfer_do_not_imply_recursion() {
+    let scratch = ScratchDir::new("recursion-policy");
+    let source = scratch.path().join("source");
+    let destination = scratch.path().join("destination");
+    let recursive_destination = scratch.path().join("recursive-destination");
+    fs::create_dir_all(source.join("nested")).expect("create source tree");
+    fs::create_dir(&destination).expect("create destination");
+    fs::create_dir(&recursive_destination).expect("create recursive destination");
+    fs::write(source.join("top.txt"), b"top\n").expect("write top");
+    fs::write(source.join("nested/deep.txt"), b"deep\n").expect("write deep");
+
+    let source_arg = source.join("");
+    let list = prsync(
+        scratch.path(),
+        [OsStr::new("--list"), source_arg.as_os_str()],
+    );
+    assert_success(&list, "non-recursive prsync --list");
+    assert!(
+        !String::from_utf8_lossy(&list.stdout).contains("nested/deep.txt"),
+        "listing must not imply recursion: {}",
+        String::from_utf8_lossy(&list.stdout)
+    );
+
+    let destination_arg = destination.join("");
+    let transfer = prsync(
+        scratch.path(),
+        [
+            OsStr::new("--parallel=2"),
+            source_arg.as_os_str(),
+            destination_arg.as_os_str(),
+        ],
+    );
+    assert_success(&transfer, "non-recursive transfer");
+    assert!(
+        !destination.join("nested/deep.txt").exists(),
+        "transfer must match the non-recursive listing"
+    );
+
+    let recursive_list = prsync(
+        scratch.path(),
+        [
+            OsStr::new("--list"),
+            OsStr::new("--recursive"),
+            source_arg.as_os_str(),
+        ],
+    );
+    assert_success(&recursive_list, "recursive prsync --list");
+    assert!(
+        String::from_utf8_lossy(&recursive_list.stdout).contains("nested/deep.txt"),
+        "an explicit --recursive listing must include nested files"
+    );
+
+    let recursive_destination_arg = recursive_destination.join("");
+    let recursive_transfer = prsync(
+        scratch.path(),
+        [
+            OsStr::new("--parallel=2"),
+            OsStr::new("--recursive"),
+            source_arg.as_os_str(),
+            recursive_destination_arg.as_os_str(),
+        ],
+    );
+    assert_success(&recursive_transfer, "recursive transfer");
+    assert!(
+        recursive_destination.join("nested/deep.txt").is_file(),
+        "an explicit --recursive transfer must include nested files"
+    );
+}
