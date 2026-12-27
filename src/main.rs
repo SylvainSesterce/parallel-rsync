@@ -22,7 +22,7 @@ use prsync::chunks;
 use prsync::cli;
 use prsync::listing::{self, FileEntry};
 use prsync::logger::{LogLevel, Logger};
-use prsync::rsync_args::{self, Invocation, Mode};
+use prsync::rsync_args::{Mode, Plan, PlanOptions};
 use prsync::tempdir::TempDir;
 
 const RED: &str = "\x1b[0;31m";
@@ -114,30 +114,29 @@ fn run(args: Vec<OsString>, logger: &Logger) -> Result<u8, Failure> {
     } else {
         Mode::Transfer
     };
-    let original = Invocation::parse(&options.rsync_args, mode)
-        .map_err(|error| Failure::usage(format!("{error}\n{}", cli::USAGE)))?;
-    let multiplex = should_multiplex(&original, &options.rsync_args);
-    let args = if multiplex {
+    let control_path = temp.path().join("ssh-%C");
+    let allow_ssh_control = std::env::var_os("RSYNC_RSH").is_none();
+    let plan = Plan::build(
+        options.rsync_args,
+        mode,
+        PlanOptions {
+            log_file: logger.path().and_then(Path::file_name),
+            ssh_control_path: allow_ssh_control.then_some(control_path.as_path()),
+        },
+    )
+    .map_err(|error| Failure::usage(format!("{error}\n{}", cli::USAGE)))?;
+    if plan.is_multiplexed() {
         logger.log(LogLevel::Info, "ssh connection multiplexing: enabled");
-        inject_ssh_multiplexing(&options.rsync_args, &temp.path().join("ssh-%C"))
-    } else {
-        options.rsync_args.clone()
-    };
-    let mut args = args;
-    if let Some(name) = logger.path().and_then(|path| path.file_name()) {
-        let mut exclude = OsString::from("--exclude=");
-        exclude.push(name);
-        args.insert(0, exclude);
+    }
+    if let Some(name) = logger.path().and_then(Path::file_name) {
         logger.log(
             LogLevel::Info,
             format!("excluding own log file: {}", name.to_string_lossy()),
         );
     }
-    let invocation = Invocation::parse(&args, mode)
-        .map_err(|error| Failure::usage(format!("{error}\n{}", cli::USAGE)))?;
 
     if options.list {
-        return list(&args, &invocation, &temp, logger);
+        return list(&plan, &temp, logger);
     }
 
     println!(
@@ -147,7 +146,7 @@ fn run(args: Vec<OsString>, logger: &Logger) -> Result<u8, Failure> {
     println!("{GREEN}INFO: Determining file list for transfer ...{RESET}");
 
     let started = Instant::now();
-    let files = list_files(&args, &temp, logger)?;
+    let files = list_files(plan.args(), &temp, logger)?;
     let total_size: u64 = files.iter().map(|file| file.size).sum();
     println!(
         "{GREEN}INFO: {} ({} MB) files to transfer.{RESET}",
@@ -178,7 +177,7 @@ fn run(args: Vec<OsString>, logger: &Logger) -> Result<u8, Failure> {
         );
     }
 
-    let transfer_args = invocation.transfer_args(&args);
+    let transfer_args = plan.transfer_args();
     logger.log(
         LogLevel::Info,
         format!("chunk command: rsync --files-from=<chunk> {transfer_args:?}"),
@@ -228,19 +227,14 @@ fn run(args: Vec<OsString>, logger: &Logger) -> Result<u8, Failure> {
 ///
 /// Informational lines go to stderr so stdout stays a machine-readable
 /// `size<TAB>path` stream.
-fn list(
-    args: &[OsString],
-    invocation: &Invocation,
-    temp: &TempDir,
-    logger: &Logger,
-) -> Result<u8, Failure> {
+fn list(plan: &Plan, temp: &TempDir, logger: &Logger) -> Result<u8, Failure> {
     let destination = temp.path().join("list-destination");
     fs::create_dir(&destination)
         .map_err(|error| io_failure("could not create the listing destination", error))?;
 
     eprintln!("{GREEN}INFO: Determining file list for transfer ...{RESET}");
     logger.log(LogLevel::Info, "listing mode");
-    let listing_args = rsync_args::listing_only_args(args, invocation, destination.as_os_str());
+    let listing_args = plan.listing_only_args(destination.as_os_str());
     let files = list_files(&listing_args, temp, logger)?;
     let total_size: u64 = files.iter().map(|file| file.size).sum();
 
@@ -258,30 +252,6 @@ fn list(
     }
 
     Ok(0)
-}
-
-/// Whether a remote-shell transfer should share one SSH connection.
-fn should_multiplex(invocation: &Invocation, args: &[OsString]) -> bool {
-    !invocation.has_rsh()
-        && std::env::var_os("RSYNC_RSH").is_none()
-        && invocation.is_remote_shell(args)
-}
-
-/// Injects an SSH control master so all chunk processes share one connection.
-///
-/// The listing pass runs before the chunks, so it establishes the master
-/// serially. That avoids the connection storm that makes servers reset or
-/// drop simultaneous SSH handshakes.
-fn inject_ssh_multiplexing(args: &[OsString], control_path: &Path) -> Vec<OsString> {
-    let mut command = OsString::from("ssh -o ControlMaster=auto -o ControlPath=");
-    command.push(control_path.as_os_str());
-    command.push(" -o ControlPersist=30s");
-
-    let mut out = Vec::with_capacity(args.len() + 2);
-    out.push(OsString::from("-e"));
-    out.push(command);
-    out.extend(args.iter().cloned());
-    out
 }
 
 /// Runs the dry-run listing pass and parses its result.

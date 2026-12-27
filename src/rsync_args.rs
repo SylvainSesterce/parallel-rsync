@@ -7,12 +7,14 @@
 //! verbatim: this module finds the source and replaces it with the root that
 //! matches the listing.
 //!
-//! The module intentionally does not understand what every option means. It
-//! only needs to know which options consume a following argument so that it
-//! can identify the positional source and destination reliably.
+//! The module does not interpret most rsync options. It tracks option arity
+//! so that the positional source and destination can be found reliably, and
+//! tracks the remote-shell option because SSH multiplexing depends on it.
+//! [`Plan::build`] parses once and produces every command line the run needs.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
+use std::path::Path;
 
 /// Whether `prsync` is going to transfer or only list entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,10 +47,92 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Options that affect the command lines produced by [`Plan::build`].
+#[derive(Debug, Default)]
+pub struct PlanOptions<'a> {
+    /// Exclude this filename from both listing and transfer invocations.
+    pub log_file: Option<&'a OsStr>,
+    /// When set, eligible remote-shell invocations share this ssh ControlPath.
+    pub ssh_control_path: Option<&'a Path>,
+}
+
+/// Every rsync command line needed for one `prsync` run.
+///
+/// The arguments are parsed once. Rewrites such as the log self-exclusion and
+/// SSH multiplexing are applied while preserving the source/destination
+/// positions, so callers never need to re-parse the rewritten arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    invocation: Invocation,
+    multiplexed: bool,
+}
+
+impl Plan {
+    /// Parses `args` and builds the listing and transfer command lines.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the arguments are malformed or use an option that
+    /// conflicts with chunked transfers.
+    pub fn build(args: Vec<OsString>, mode: Mode, options: PlanOptions<'_>) -> Result<Self, Error> {
+        let mut invocation = Invocation::parse(args, mode)?;
+        let multiplexed = options.ssh_control_path.is_some()
+            && !invocation.has_rsh()
+            && invocation.is_remote_shell();
+
+        let mut prefix = Vec::new();
+        if let Some(log_file) = options.log_file {
+            let mut exclude = OsString::from("--exclude=");
+            exclude.push(log_file);
+            prefix.push(exclude);
+        }
+        if multiplexed && let Some(control_path) = options.ssh_control_path {
+            let mut command = OsString::from("ssh -o ControlMaster=auto -o ControlPath=");
+            command.push(control_path.as_os_str());
+            command.push(" -o ControlPersist=30s");
+            prefix.push(OsString::from("-e"));
+            prefix.push(command);
+        }
+        invocation.prepend(prefix);
+
+        Ok(Self {
+            invocation,
+            multiplexed,
+        })
+    }
+
+    /// The parsed invocation, including injected options.
+    pub fn invocation(&self) -> &Invocation {
+        &self.invocation
+    }
+
+    /// The final base arguments, used by the transfer listing pass.
+    pub fn args(&self) -> &[OsString] {
+        self.invocation.args()
+    }
+
+    /// Whether an SSH ControlMaster option was injected.
+    pub fn is_multiplexed(&self) -> bool {
+        self.multiplexed
+    }
+
+    /// Arguments for a chunk transfer, with the source rewritten.
+    pub fn transfer_args(&self) -> Vec<OsString> {
+        self.invocation.transfer_args()
+    }
+
+    /// Arguments for a `--list` pass using a fresh destination.
+    pub fn listing_only_args(&self, destination: &OsStr) -> Vec<OsString> {
+        self.invocation.listing_only_args(destination)
+    }
+}
+
 /// The source/destination position of an rsync command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
-    positionals: Vec<usize>,
+    args: Vec<OsString>,
+    source_index: usize,
+    destination_index: Option<usize>,
     has_rsh: bool,
 }
 
@@ -60,7 +144,7 @@ impl Invocation {
     /// Returns an error when the source is missing, when multiple sources are
     /// given (`--files-from` cannot combine them), or when an option that
     /// conflicts with chunked transfers is present.
-    pub fn parse(args: &[OsString], mode: Mode) -> Result<Self, Error> {
+    pub fn parse(args: Vec<OsString>, mode: Mode) -> Result<Self, Error> {
         let mut positionals = Vec::new();
         let mut has_rsh = false;
         let mut end_of_options = false;
@@ -126,33 +210,52 @@ impl Invocation {
             index += 1;
         }
 
-        if positionals.is_empty() {
+        let Some(source_index) = positionals.first().copied() else {
             return Err(Error::new("missing rsync source argument"));
-        }
+        };
         if positionals.len() > 2 {
             return Err(Error::new(
                 "prsync supports exactly one rsync source and one destination \
                  (rsync --files-from cannot combine multiple sources)",
             ));
         }
-        if mode == Mode::Transfer && positionals.len() < 2 {
+        let destination_index = positionals.get(1).copied();
+        if mode == Mode::Transfer && destination_index.is_none() {
             return Err(Error::new("missing rsync destination argument"));
         }
 
         Ok(Self {
-            positionals,
+            args,
+            source_index,
+            destination_index,
             has_rsh,
         })
     }
 
-    /// Index of the source argument in the original slice.
+    /// The arguments owned by this invocation.
+    pub fn args(&self) -> &[OsString] {
+        &self.args
+    }
+
+    /// The source argument.
+    pub fn source(&self) -> &OsStr {
+        self.args[self.source_index].as_os_str()
+    }
+
+    /// The destination argument, if one was supplied.
+    pub fn destination(&self) -> Option<&OsStr> {
+        self.destination_index
+            .map(|index| self.args[index].as_os_str())
+    }
+
+    /// Index of the source argument in [`Self::args`].
     pub fn source_index(&self) -> usize {
-        self.positionals[0]
+        self.source_index
     }
 
     /// Index of the destination argument, if one was supplied.
     pub fn destination_index(&self) -> Option<usize> {
-        self.positionals.get(1).copied()
+        self.destination_index
     }
 
     /// Whether the user supplied `-e` or `--rsh`.
@@ -164,11 +267,8 @@ impl Invocation {
     ///
     /// Daemon endpoints (`host::module` and `rsync://`) are not remote-shell
     /// endpoints and do not use `ssh`.
-    pub fn is_remote_shell(&self, args: &[OsString]) -> bool {
-        is_remote_shell_spec(&args[self.source_index()])
-            || self
-                .destination_index()
-                .is_some_and(|index| is_remote_shell_spec(&args[index]))
+    pub fn is_remote_shell(&self) -> bool {
+        is_remote_shell_spec(self.source()) || self.destination().is_some_and(is_remote_shell_spec)
     }
 
     /// Returns the arguments for a chunk transfer.
@@ -178,36 +278,44 @@ impl Invocation {
     /// listed explicitly. Listed directory entries are created without
     /// recursing into them, which prevents chunks from transferring each
     /// other's files.
-    pub fn transfer_args(&self, args: &[OsString]) -> Vec<OsString> {
-        let mut out = args.to_vec();
-        let source_index = self.source_index();
-        out[source_index] = transfer_root(&args[source_index]);
+    pub fn transfer_args(&self) -> Vec<OsString> {
+        let mut out = self.args.clone();
+        out[self.source_index] = transfer_root(&self.args[self.source_index]);
         insert_option(&mut out, OsString::from("--no-r"));
         out
     }
-}
 
-/// Builds the arguments for a listing-only pass.
-///
-/// The supplied destination argument, if any, is discarded and replaced by
-/// `destination` so the dry run lists every entry rather than only the
-/// entries that differ from the user's destination. Recursion is left exactly
-/// as the user supplied it, matching the transfer pass.
-pub fn listing_only_args(
-    args: &[OsString],
-    invocation: &Invocation,
-    destination: &OsStr,
-) -> Vec<OsString> {
-    let mut out = Vec::with_capacity(args.len() + 1);
-    for (index, arg) in args.iter().enumerate() {
-        if Some(index) == invocation.destination_index() {
-            continue;
+    /// Builds the arguments for a listing-only pass.
+    ///
+    /// The supplied destination argument, if any, is discarded and replaced by
+    /// `destination` so the dry run lists every entry rather than only the
+    /// entries that differ from the user's destination. Recursion is left
+    /// exactly as the user supplied it, matching the transfer pass.
+    pub fn listing_only_args(&self, destination: &OsStr) -> Vec<OsString> {
+        let mut out = Vec::with_capacity(self.args.len() + 1);
+        for (index, arg) in self.args.iter().enumerate() {
+            if Some(index) == self.destination_index {
+                continue;
+            }
+            out.push(arg.clone());
         }
-        out.push(arg.clone());
+
+        out.push(destination.to_owned());
+        out
     }
 
-    out.push(destination.to_owned());
-    out
+    /// Prepends options while keeping positional indices valid.
+    fn prepend(&mut self, prefix: Vec<OsString>) {
+        if prefix.is_empty() {
+            return;
+        }
+        let offset = prefix.len();
+        self.source_index += offset;
+        if let Some(index) = &mut self.destination_index {
+            *index += offset;
+        }
+        self.args.splice(0..0, prefix);
+    }
 }
 
 /// Inserts an option before a `--` terminator, or appends it.
@@ -487,7 +595,7 @@ mod tests {
             "host:html",
             ".",
         ]);
-        let invocation = Invocation::parse(&args, Mode::Transfer).expect("valid");
+        let invocation = Invocation::parse(args, Mode::Transfer).expect("valid");
         assert_eq!(invocation.source_index(), 5);
         assert_eq!(invocation.destination_index(), Some(6));
         assert!(invocation.has_rsh());
@@ -496,7 +604,7 @@ mod tests {
     #[test]
     fn handles_attached_option_values() {
         let args = os_strings(&["--exclude=raw", "-essh", "-B1024", "src", "dst"]);
-        let invocation = Invocation::parse(&args, Mode::Transfer).expect("valid");
+        let invocation = Invocation::parse(args, Mode::Transfer).expect("valid");
         assert_eq!(invocation.source_index(), 3);
         assert_eq!(invocation.destination_index(), Some(4));
         assert!(invocation.has_rsh());
@@ -505,7 +613,7 @@ mod tests {
     #[test]
     fn rejects_multiple_sources() {
         let args = os_strings(&["a", "b", "dest"]);
-        assert!(Invocation::parse(&args, Mode::Transfer).is_err());
+        assert!(Invocation::parse(args, Mode::Transfer).is_err());
     }
 
     #[test]
@@ -521,7 +629,7 @@ mod tests {
             &["-R", "src", "dst"],
         ] {
             assert!(
-                Invocation::parse(&os_strings(args), Mode::Transfer).is_err(),
+                Invocation::parse(os_strings(args), Mode::Transfer).is_err(),
                 "expected {args:?} to be rejected"
             );
         }
@@ -530,24 +638,24 @@ mod tests {
     #[test]
     fn replaces_the_source_and_disables_recursion() {
         let args = os_strings(&["-r", "host:html", "."]);
-        let invocation = Invocation::parse(&args, Mode::Transfer).expect("valid");
-        let transfer = invocation.transfer_args(&args);
+        let invocation = Invocation::parse(args, Mode::Transfer).expect("valid");
+        let transfer = invocation.transfer_args();
         assert_eq!(transfer, os_strings(&["-r", "host:.", ".", "--no-r"]));
     }
 
     #[test]
     fn inserts_options_before_a_terminator() {
         let args = os_strings(&["-r", "--", "host:html", "."]);
-        let invocation = Invocation::parse(&args, Mode::Transfer).expect("valid");
-        let transfer = invocation.transfer_args(&args);
+        let invocation = Invocation::parse(args, Mode::Transfer).expect("valid");
+        let transfer = invocation.transfer_args();
         assert_eq!(transfer, os_strings(&["-r", "--no-r", "--", "host:.", "."]));
     }
 
     #[test]
     fn builds_listing_arguments_without_the_user_destination() {
         let args = os_strings(&["-v", "host:html", "dst"]);
-        let invocation = Invocation::parse(&args, Mode::List).expect("valid");
-        let listing = listing_only_args(&args, &invocation, OsStr::new("/tmp/empty"));
+        let invocation = Invocation::parse(args, Mode::List).expect("valid");
+        let listing = invocation.listing_only_args(OsStr::new("/tmp/empty"));
         assert_eq!(
             listing,
             os_strings(&["-v", "host:html", "/tmp/empty"]),
@@ -558,8 +666,8 @@ mod tests {
     #[test]
     fn preserves_an_explicit_recursion_choice() {
         let args = os_strings(&["-r", "src", "dst"]);
-        let invocation = Invocation::parse(&args, Mode::List).expect("valid");
-        let listing = listing_only_args(&args, &invocation, OsStr::new("/tmp/empty"));
+        let invocation = Invocation::parse(args, Mode::List).expect("valid");
+        let listing = invocation.listing_only_args(OsStr::new("/tmp/empty"));
         assert_eq!(listing, os_strings(&["-r", "src", "/tmp/empty"]));
     }
 
@@ -642,5 +750,117 @@ mod tests {
         assert!(!is_remote_shell_spec(OsStr::new("/local/path")));
         assert!(!is_remote_shell_spec(OsStr::new("local/file:with/colon")));
         assert!(is_remote_shell_spec(OsStr::new("local:looks/remote")));
+    }
+
+    #[test]
+    fn plan_injects_log_exclusion_and_ssh_multiplexing_while_keeping_indices_valid() {
+        let args = os_strings(&["-r", "host:html", "."]);
+        let control_path = Path::new("/tmp/ssh-%C");
+        let plan = Plan::build(
+            args,
+            Mode::Transfer,
+            PlanOptions {
+                log_file: Some(OsStr::new(".prsync-test.log")),
+                ssh_control_path: Some(control_path),
+            },
+        )
+        .expect("valid plan");
+
+        assert!(plan.is_multiplexed());
+        assert_eq!(
+            plan.args(),
+            os_strings(&[
+                "--exclude=.prsync-test.log",
+                "-e",
+                "ssh -o ControlMaster=auto -o ControlPath=/tmp/ssh-%C -o ControlPersist=30s",
+                "-r",
+                "host:html",
+                ".",
+            ])
+        );
+        assert_eq!(plan.invocation().source(), OsStr::new("host:html"));
+        assert_eq!(plan.invocation().destination(), Some(OsStr::new(".")));
+        assert_eq!(
+            plan.transfer_args(),
+            os_strings(&[
+                "--exclude=.prsync-test.log",
+                "-e",
+                "ssh -o ControlMaster=auto -o ControlPath=/tmp/ssh-%C -o ControlPersist=30s",
+                "-r",
+                "host:.",
+                ".",
+                "--no-r",
+            ])
+        );
+    }
+
+    #[test]
+    fn plan_respects_an_explicit_remote_shell() {
+        let args = os_strings(&["-e", "ssh -p 22", "host:html", "."]);
+        let plan = Plan::build(
+            args,
+            Mode::Transfer,
+            PlanOptions {
+                log_file: None,
+                ssh_control_path: Some(Path::new("/tmp/ssh-%C")),
+            },
+        )
+        .expect("valid plan");
+
+        assert!(!plan.is_multiplexed());
+        assert_eq!(
+            plan.args(),
+            os_strings(&["-e", "ssh -p 22", "host:html", "."])
+        );
+    }
+
+    #[test]
+    fn plan_does_not_multiplex_local_or_daemon_endpoints() {
+        for args in [
+            &["-r", "src", "dst"][..],
+            &["--archive", "host::module", "dst"],
+            &["--archive", "rsync://host/module", "dst"],
+        ] {
+            let plan = Plan::build(
+                os_strings(args),
+                Mode::Transfer,
+                PlanOptions {
+                    log_file: None,
+                    ssh_control_path: Some(Path::new("/tmp/ssh-%C")),
+                },
+            )
+            .expect("valid plan");
+            assert!(!plan.is_multiplexed(), "args were {args:?}");
+        }
+    }
+
+    #[test]
+    fn covers_every_argument_taking_option_in_installed_rsync() {
+        let Ok(output) = std::process::Command::new("rsync").arg("--help").output() else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+
+        let help = String::from_utf8_lossy(&output.stdout);
+        let mut missing = Vec::new();
+        for line in help.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("--") else {
+                continue;
+            };
+            let end = rest
+                .find(|character| matches!(character, '=' | ',' | ' '))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if rest[end..].starts_with('=') && !LONG_OPTIONS_WITH_ARGUMENT.contains(&name) {
+                missing.push(name.to_owned());
+            }
+        }
+
+        assert!(
+            missing.is_empty(),
+            "LONG_OPTIONS_WITH_ARGUMENT is missing rsync options with arguments: {missing:?}"
+        );
     }
 }
