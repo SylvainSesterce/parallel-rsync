@@ -849,9 +849,7 @@ mod tests {
             let Some(rest) = line.trim_start().strip_prefix("--") else {
                 continue;
             };
-            let end = rest
-                .find(|character| matches!(character, '=' | ',' | ' '))
-                .unwrap_or(rest.len());
+            let end = rest.find(['=', ',', ' ']).unwrap_or(rest.len());
             let name = &rest[..end];
             if rest[end..].starts_with('=') && !LONG_OPTIONS_WITH_ARGUMENT.contains(&name) {
                 missing.push(name.to_owned());
