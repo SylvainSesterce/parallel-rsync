@@ -4,7 +4,8 @@
 //! with the smallest running total. This yields the classic LPT bound: no
 //! chunk exceeds the average chunk load by more than the largest entry.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use crate::listing::FileEntry;
 
@@ -52,10 +53,29 @@ pub fn assign(files: &[FileEntry], parallelism: usize) -> Vec<Chunk> {
             }
         }
         chunks[lightest].total_size += file.size;
-        chunks[lightest].paths.push(file.path.clone());
+        chunks[lightest].paths.push(transfer_path(&file.path));
     }
 
     chunks
+}
+
+/// Removes the trailing slash rsync uses to mark a directory entry.
+///
+/// `--files-from` treats `dir/` as "copy this directory recursively", while
+/// `dir` only creates the directory. Since every file is listed explicitly,
+/// keeping the slash would make a chunk transfer other chunks' files.
+fn transfer_path(path: &OsStr) -> OsString {
+    let bytes = path.as_bytes();
+    let end = bytes
+        .iter()
+        .rposition(|&byte| byte != b'/')
+        .map_or(0, |index| index + 1);
+
+    if end == 0 || end == bytes.len() {
+        path.to_owned()
+    } else {
+        OsString::from_vec(bytes[..end].to_vec())
+    }
 }
 
 #[cfg(test)]
@@ -134,5 +154,25 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].total_size, 7);
         assert_eq!(chunks[0].paths.len(), 1);
+    }
+
+    #[test]
+    fn strips_directory_markers_from_chunk_paths() {
+        let input = vec![
+            FileEntry {
+                size: 4096,
+                path: OsString::from("dir/"),
+            },
+            FileEntry {
+                size: 1,
+                path: OsString::from("dir/file.txt"),
+            },
+        ];
+
+        let chunks = assign(&input, 1);
+        assert_eq!(
+            chunks[0].paths,
+            [OsString::from("dir"), OsString::from("dir/file.txt")]
+        );
     }
 }
